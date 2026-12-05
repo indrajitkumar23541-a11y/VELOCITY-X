@@ -9,6 +9,7 @@ interface MobileControlsProps {
   nitroPercent: number;
   isNitroActive: boolean;
   tiltSteeringEnabled?: boolean;
+  autoGasEnabled?: boolean;
   tiltAngle?: number;
   steerAxis?: number;
   onCalibrateTilt?: () => void;
@@ -20,6 +21,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
   nitroPercent,
   isNitroActive,
   tiltSteeringEnabled = false,
+  autoGasEnabled = false,
   tiltAngle = 0,
   onCalibrateTilt,
 }) => {
@@ -251,7 +253,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
 
         {/* Gas / Race Pedal */}
         <button
-          className="touch-btn pedal-btn gas-pedal"
+          className={`touch-btn pedal-btn gas-pedal ${autoGasEnabled ? 'auto-gas-on' : ''}`}
           aria-label="Accelerate Throttle"
           onPointerDown={(e) => {
             e.preventDefault();
@@ -276,7 +278,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
             handleThrottleEnd();
           }}
         >
-          <span className="pedal-label">GAS</span>
+          <span className="pedal-label">{autoGasEnabled ? 'AUTO' : 'GAS'}</span>
         </button>
       </div>
     </div>

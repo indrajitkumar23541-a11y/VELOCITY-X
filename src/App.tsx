@@ -1,8 +1,20 @@
 // VELOCITY X - Complete 4-Step Cinematic Racing Flow & Hardware-Adaptive Engine
 import React, { useEffect, useRef, useState, useCallback, Suspense } from 'react';
 import type { Engine, HUDData, GameSummary } from './game/Engine';
-import { StorageManager, CarConfig, GameStats } from './game/Storage';
+import {
+  StorageManager,
+  CarConfig,
+  CarUpgrades,
+  GameStats,
+  GameMode,
+  GraphicsQuality,
+  CameraMode,
+  SpoilerStyle,
+  getEffectiveCarStats,
+  getUpgradeCost,
+} from './game/Storage';
 import { PlayerCar, PlayerControls, getModelPathForCarType } from './game/PlayerCar';
+import { VehicleModelCache } from './game/VehicleModelCache';
 import { audioManager } from './game/AudioManager';
 import { HapticsManager } from './game/HapticsManager';
 import { tiltManager } from './game/TiltManager';
@@ -18,6 +30,8 @@ import { updateManager } from './game/UpdateManager';
 // Lazy load modals to eliminate unused JavaScript on initial render
 const GameOverModal = React.lazy(() => import('./components/GameOverModal').then(m => ({ default: m.GameOverModal })));
 const LeaderboardModal = React.lazy(() => import('./components/LeaderboardModal').then(m => ({ default: m.LeaderboardModal })));
+const PauseModal = React.lazy(() => import('./components/PauseModal').then(m => ({ default: m.PauseModal })));
+const MissionsModal = React.lazy(() => import('./components/MissionsModal').then(m => ({ default: m.MissionsModal })));
 import {
   Volume2,
   VolumeX,
@@ -33,7 +47,11 @@ import {
   ChevronRight,
   Zap,
   Shield,
-  Gauge
+  Gauge,
+  Target,
+  Wrench,
+  Palette,
+  ArrowUpCircle
 } from 'lucide-react';
 
 export type GameState = 'SPLASH' | 'SELECT_TRACK' | 'SELECT_CAR' | 'COUNTDOWN' | 'RACING' | 'GARAGE' | 'GAME_OVER';
@@ -86,6 +104,10 @@ export const App: React.FC = () => {
 
   const [isMuted, setIsMuted] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
+  const [showMissions, setShowMissions] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [selectedMode, setSelectedMode] = useState<GameMode>(() => StorageManager.getStats().selectedMode || 'PURSUIT');
+  const [showroomTab, setShowroomTab] = useState<'VISUAL' | 'TUNING'>('VISUAL');
   const [tiltSteeringEnabled, setTiltSteeringEnabled] = useState<boolean>(() => {
     return StorageManager.getStats().tiltSteeringEnabled ?? false;
   });
@@ -96,6 +118,20 @@ export const App: React.FC = () => {
     gear: 1,
     rpm: 800,
     nitroPercent: 100,
+    hp: 100,
+    maxHp: 100,
+    shieldActive: false,
+    magnetActive: false,
+    empStunActive: false,
+    heatLevel: 1,
+    mode: 'PURSUIT',
+    timeRemaining: 60,
+    isWrongWay: false,
+    isSlipstreaming: false,
+    inTunnel: false,
+    cameraMode: 'CHASE',
+    isPaused: false,
+    bonusCoinsThisRun: 0,
     score: 0,
     distanceMeters: 0,
     combo: 1,
@@ -113,6 +149,12 @@ export const App: React.FC = () => {
   const [nearMissAlert, setNearMissAlert] = useState<{ text: string; combo: number; id: number } | null>(null);
   const [evadedBonus, setEvadedBonus] = useState<number | null>(null);
   const [founderMilestoneAlert, setFounderMilestoneAlert] = useState<string | null>(null);
+  const [actionBanner, setActionBanner] = useState<{
+    title: string;
+    subtitle: string;
+    color: 'cyan' | 'gold' | 'green' | 'purple' | 'amber';
+    id: number;
+  } | null>(null);
   const [summary, setSummary] = useState<GameSummary | null>(null);
 
   // Asynchronous Engine Initializer (Separates 511KB Three.js chunk from initial Splash paint)
@@ -138,8 +180,13 @@ export const App: React.FC = () => {
           setFounderMilestoneAlert(`👑 ${Math.round(milestoneMeters / 1000)},000M MILESTONE — INDRAJIT KUMAR FOUNDER ZONE`);
           setTimeout(() => setFounderMilestoneAlert(null), 4500);
         };
+        engine.onActionBanner = (title, subtitle, color) => {
+          setActionBanner({ title, subtitle, color, id: Date.now() });
+          setTimeout(() => setActionBanner(prev => (prev && prev.title === title ? null : prev)), 2200);
+        };
         engine.onGameOver = (runSummary) => {
           isLaunchingRaceRef.current = false;
+          setIsPaused(false);
           tiltManager.stop();
           audioManager.stopAllGameSounds();
           setSummary(runSummary);
@@ -154,15 +201,18 @@ export const App: React.FC = () => {
     return engineRef.current;
   }, []);
 
-  // 1. Preload authentic 3D supercars on launch and cleanup lifecycle
+  // 1. Preload selected supercar immediately; silently warm up Engine + core traffic GLBs after Splash paints
   useEffect(() => {
-    // Preload authentic 3D supercar models during splash screen for instant player and highway traffic loading
-    PlayerCar.preloadModel('./models/porsche.glb').catch(() => {});
-    PlayerCar.preloadModel('./models/supercar_1.glb').catch(() => {});
-    PlayerCar.preloadModel('./models/gemera.glb').catch(() => {});
-    PlayerCar.preloadModel('./models/regera.glb').catch(() => {});
-    PlayerCar.preloadModel('./models/agera.glb').catch(() => {});
+    const initialModel = getModelPathForCarType(activeCar.type);
+    PlayerCar.preloadModel(initialModel).catch(() => {});
+
+    const warmupTimer = window.setTimeout(() => {
+      import('./game/Engine').catch(() => {});
+      VehicleModelCache.preloadCoreTraffic().catch(() => {});
+    }, 900);
+
     return () => {
+      clearTimeout(warmupTimer);
       tiltManager.stop();
       if (engineRef.current) {
         engineRef.current.destroy();
@@ -233,6 +283,19 @@ export const App: React.FC = () => {
       if (e.key.toLowerCase() === 'c' && engineRef.current) {
         if (e.repeat) return;
         engineRef.current.toggleWeather();
+        return;
+      }
+      if (e.key.toLowerCase() === 'v' && gameState === 'RACING' && engineRef.current) {
+        if (e.repeat) return;
+        const nextCam = engineRef.current.cycleCameraMode();
+        setStats(StorageManager.saveStats({ cameraMode: nextCam }));
+        return;
+      }
+      if ((e.key === 'Escape' || e.key.toLowerCase() === 'p') && gameState === 'RACING' && engineRef.current) {
+        if (e.repeat) return;
+        const nextPaused = !engineRef.current.isPaused;
+        engineRef.current.setPaused(nextPaused);
+        setIsPaused(nextPaused);
         return;
       }
       if (gameState !== 'RACING' || !engineRef.current) return;
@@ -388,15 +451,94 @@ export const App: React.FC = () => {
     }
   };
 
-  // Instant 1-Tap Quick Race (Starts immediately in < 0.6s)
-  const launchQuickRace = useCallback(async () => {
+  const handleSpoilerSelect = (spoiler: SpoilerStyle) => {
+    HapticsManager.buttonTap();
+    StorageManager.updateCarCustomization(activeCar.id, activeCar.color, activeCar.underglowColor, spoiler);
+    const updatedCars = StorageManager.getCars();
+    setCars(updatedCars);
+    const found = updatedCars.find(c => c.id === activeCar.id);
+    if (found) {
+      setActiveCar(found);
+      if (engineRef.current) {
+        engineRef.current.setCarConfig(found);
+      }
+    }
+  };
+
+  const handleUpgradeStat = (stat: keyof CarUpgrades) => {
+    const res = StorageManager.upgradeCarStat(activeCar.id, stat);
+    if (res.success) {
+      HapticsManager.nearMiss();
+      audioManager.playCoinUnlock();
+      const updatedCars = StorageManager.getCars();
+      setCars(updatedCars);
+      setStats(StorageManager.getStats());
+      const found = updatedCars.find(c => c.id === activeCar.id);
+      if (found) {
+        setActiveCar(found);
+        if (engineRef.current) {
+          engineRef.current.setCarConfig(found);
+        }
+      }
+    }
+  };
+
+  const handleSelectMode = (mode: GameMode) => {
+    HapticsManager.buttonTap();
+    setSelectedMode(mode);
+    setStats(StorageManager.saveStats({ selectedMode: mode }));
+    if (engineRef.current) {
+      engineRef.current.setGameMode(mode);
+    }
+  };
+
+  const handleTogglePause = useCallback(() => {
+    if (!engineRef.current || gameState !== 'RACING') return;
+    HapticsManager.buttonTap();
+    const next = !engineRef.current.isPaused;
+    engineRef.current.setPaused(next);
+    setIsPaused(next);
+  }, [gameState]);
+
+  const handleCycleCamera = useCallback(() => {
+    if (!engineRef.current) return;
+    HapticsManager.buttonTap();
+    const nextCam = engineRef.current.cycleCameraMode();
+    setStats(StorageManager.saveStats({ cameraMode: nextCam }));
+  }, []);
+
+  const handleChangeQuality = (q: GraphicsQuality) => {
+    setStats(StorageManager.saveStats({ graphicsQuality: q }));
+    engineRef.current?.setGraphicsQuality(q);
+  };
+
+  const handleChangeCamera = (cam: CameraMode) => {
+    setStats(StorageManager.saveStats({ cameraMode: cam }));
+    engineRef.current?.setCameraMode(cam);
+  };
+
+  const handleToggleAutoGas = () => {
+    const next = !stats.autoGasEnabled;
+    setStats(StorageManager.saveStats({ autoGasEnabled: next }));
+    engineRef.current?.setAutoGas(next);
+  };
+
+  const handleToggleSynthwave = () => {
+    const next = !stats.synthwaveEnabled;
+    setStats(StorageManager.saveStats({ synthwaveEnabled: next }));
+    audioManager.setSynthwaveEnabled(next);
+  };
+
+  // Shared Zero-Lag Race Launcher: preloads active car + core traffic + compiles WebGL shaders before GO!
+  const prepareAndStartRace = useCallback(async (isQuick: boolean) => {
     if (gameState === 'COUNTDOWN' || isLaunchingRaceRef.current) return;
     isLaunchingRaceRef.current = true;
     HapticsManager.buttonTap();
     audioManager.unlock();
-    if (document.documentElement.requestFullscreen) {
+    if (isQuick && document.documentElement.requestFullscreen) {
       document.documentElement.requestFullscreen().catch(() => {});
     }
+
     const carToRace = activeCar.unlocked ? activeCar : (cars.find(c => c.unlocked) || cars[0]);
     if (carToRace.id !== activeCar.id) {
       setActiveCar(carToRace);
@@ -405,35 +547,72 @@ export const App: React.FC = () => {
     }
     StorageManager.saveStats({ selectedCarId: carToRace.id });
 
-    let engine = engineRef.current;
-    if (!engine) {
-      try {
-        engine = await initEngineAsync(carToRace);
-      } catch (err) {
-        console.error('Failed to initialize engine for quick race:', err);
-        isLaunchingRaceRef.current = false;
-        return;
-      }
+    setIsPaused(false);
+    setGameState('COUNTDOWN');
+    setCountdown(isQuick ? 1 : 3);
+    audioManager.playCountdownBeep(false);
+
+    const launchStart = performance.now();
+    const modelPath = getModelPathForCarType(carToRace.type);
+
+    let step2Timer: number | null = null;
+    let step1Timer: number | null = null;
+    if (!isQuick) {
+      step2Timer = window.setTimeout(() => {
+        setCountdown(2);
+        audioManager.playCountdownBeep(false);
+      }, 350);
+      step1Timer = window.setTimeout(() => {
+        setCountdown(1);
+        audioManager.playCountdownBeep(false);
+      }, 700);
     }
 
-    if (!engine) {
-      console.warn('Game engine unavailable for quick race');
+    let engine: Engine | null = engineRef.current;
+    try {
+      const [resolvedEngine] = await Promise.all([
+        engine ? Promise.resolve(engine) : initEngineAsync(carToRace),
+        Promise.race([
+          Promise.all([
+            PlayerCar.preloadModel(modelPath).catch(() => null),
+            VehicleModelCache.preloadCoreTraffic().catch(() => null),
+          ]),
+          new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+        ]),
+      ]);
+      engine = resolvedEngine;
+    } catch (err) {
+      console.error('Failed to initialize engine for race:', err);
+      if (step2Timer) clearTimeout(step2Timer);
+      if (step1Timer) clearTimeout(step1Timer);
       isLaunchingRaceRef.current = false;
       return;
     }
 
-    const modelPath = getModelPathForCarType(carToRace.type);
-    await PlayerCar.preloadModel(modelPath).catch(() => {});
+    if (!engine) {
+      console.warn('Game engine unavailable for race');
+      if (step2Timer) clearTimeout(step2Timer);
+      if (step1Timer) clearTimeout(step1Timer);
+      isLaunchingRaceRef.current = false;
+      return;
+    }
 
     engine.setCarConfig(carToRace);
     engine.setTurntableMode(false);
     engine.setTrackEnvironment(selectedTrack);
+    engine.setGameMode(selectedMode);
 
-    setGameState('COUNTDOWN');
-    setCountdown(1);
-    audioManager.playCountdownBeep(false);
+    // Let any resolved PlayerCar GLB promise attach to carRoot, then pre-compile WebGL shaders
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
+    engine.warmupForRace();
 
-    setTimeout(() => {
+    const targetCountdownMs = isQuick ? 400 : 1050;
+    const elapsedMs = performance.now() - launchStart;
+    const remainingMs = Math.max(0, targetCountdownMs - elapsedMs);
+
+    window.setTimeout(() => {
+      if (step2Timer) clearTimeout(step2Timer);
+      if (step1Timer) clearTimeout(step1Timer);
       setCountdown('GO!');
       audioManager.playCountdownBeep(true);
       if (engineRef.current) {
@@ -447,79 +626,19 @@ export const App: React.FC = () => {
       }
       setGameState('RACING');
       isLaunchingRaceRef.current = false;
-      setTimeout(() => setCountdown(null), 500);
-    }, 400);
-  }, [activeCar, cars, selectedTrack, tiltSteeringEnabled, gameState, initEngineAsync]);
+      window.setTimeout(() => setCountdown(null), 500);
+    }, remainingMs);
+  }, [activeCar, cars, selectedTrack, selectedMode, tiltSteeringEnabled, gameState, initEngineAsync]);
 
-  // Step 3 -> Step 4: Launch Race with Snappy 3-2-1-GO! Countdown (1.2s total)
-  const launchCountdownAndRace = useCallback(async () => {
-    if (gameState === 'COUNTDOWN' || isLaunchingRaceRef.current) return;
-    isLaunchingRaceRef.current = true;
-    HapticsManager.buttonTap();
-    audioManager.unlock();
-    const carToRace = activeCar.unlocked ? activeCar : (cars.find(c => c.unlocked) || cars[0]);
-    if (carToRace.id !== activeCar.id) {
-      setActiveCar(carToRace);
-      const idx = cars.findIndex(c => c.id === carToRace.id);
-      if (idx >= 0) setActiveCarIndex(idx);
-    }
-    StorageManager.saveStats({ selectedCarId: carToRace.id });
+  // Instant 1-Tap Quick Race (Zero-Lag Pre-warmed Launch)
+  const launchQuickRace = useCallback(() => {
+    void prepareAndStartRace(true);
+  }, [prepareAndStartRace]);
 
-    let engine = engineRef.current;
-    if (!engine) {
-      try {
-        engine = await initEngineAsync(carToRace);
-      } catch (err) {
-        console.error('Failed to initialize engine for countdown race:', err);
-        isLaunchingRaceRef.current = false;
-        return;
-      }
-    }
-
-    if (!engine) {
-      console.warn('Game engine unavailable for countdown race');
-      isLaunchingRaceRef.current = false;
-      return;
-    }
-
-    const modelPath = getModelPathForCarType(carToRace.type);
-    await PlayerCar.preloadModel(modelPath).catch(() => {});
-
-    engine.setCarConfig(carToRace);
-    engine.setTurntableMode(false);
-    engine.setTrackEnvironment(selectedTrack);
-
-    setGameState('COUNTDOWN');
-    setCountdown(3);
-    audioManager.playCountdownBeep(false);
-
-    setTimeout(() => {
-      setCountdown(2);
-      audioManager.playCountdownBeep(false);
-    }, 350);
-
-    setTimeout(() => {
-      setCountdown(1);
-      audioManager.playCountdownBeep(false);
-    }, 700);
-
-    setTimeout(() => {
-      setCountdown('GO!');
-      audioManager.playCountdownBeep(true);
-      if (engineRef.current) {
-        engineRef.current.start();
-      }
-      if (tiltSteeringEnabled) {
-        tiltManager.start();
-        tiltManager.calibrate();
-      } else {
-        tiltManager.stop();
-      }
-      setGameState('RACING');
-      isLaunchingRaceRef.current = false;
-      setTimeout(() => setCountdown(null), 500);
-    }, 1050);
-  }, [activeCar, cars, selectedTrack, tiltSteeringEnabled, gameState, initEngineAsync]);
+  // Step 3 -> Step 4: Launch Race with Snappy 3-2-1-GO! Countdown
+  const launchCountdownAndRace = useCallback(() => {
+    void prepareAndStartRace(false);
+  }, [prepareAndStartRace]);
 
   // Sound Toggle
   const toggleAudio = useCallback(() => {
@@ -686,7 +805,7 @@ export const App: React.FC = () => {
                 </div>
                 <h3 className="track-name">TOKYO CYBER NIGHT</h3>
                 <p className="track-sub">
-                  Wet reflective expressway, glowing streetlights, Japanese neon billboards & midnight rain atmosphere.
+                  Wet reflective expressway, glowing streetlights, Japanese neon billboards &amp; midnight rain atmosphere.
                 </p>
                 <div className="track-card-select-btn">
                   <span>SELECT NIGHT EXP-9</span>
@@ -704,11 +823,39 @@ export const App: React.FC = () => {
                 </div>
                 <h3 className="track-name">GOLDEN DAYLIGHT</h3>
                 <p className="track-sub">
-                  Bright sunlit expressway, crisp long shadows, clear city skyline & high daytime visibility.
+                  Bright sunlit expressway, crisp long shadows, clear city skyline &amp; high daytime visibility.
                 </p>
                 <div className="track-card-select-btn">
                   <span>SELECT SUNNY CRUISE</span>
                 </div>
+              </div>
+            </div>
+
+            {/* Game Mode Selector */}
+            <div className="mode-selector-strip">
+              <span className="mode-strip-label">GAME MODE:</span>
+              <div className="mode-pills-row">
+                <button
+                  type="button"
+                  className={`mode-pill-btn ${selectedMode === 'PURSUIT' ? 'active' : ''}`}
+                  onClick={() => handleSelectMode('PURSUIT')}
+                >
+                  🚨 PURSUIT (HEAT 1–5★)
+                </button>
+                <button
+                  type="button"
+                  className={`mode-pill-btn ${selectedMode === 'TWO_WAY' ? 'active' : ''}`}
+                  onClick={() => handleSelectMode('TWO_WAY')}
+                >
+                  ↔️ TWO-WAY (2X ONCOMING)
+                </button>
+                <button
+                  type="button"
+                  className={`mode-pill-btn ${selectedMode === 'TIME_ATTACK' ? 'active' : ''}`}
+                  onClick={() => handleSelectMode('TIME_ATTACK')}
+                >
+                  ⏱️ TIME ATTACK (60s)
+                </button>
               </div>
             </div>
 
@@ -754,6 +901,17 @@ export const App: React.FC = () => {
                 type="button"
                 className="showroom-back-btn"
                 style={{ padding: '8px 12px' }}
+                onClick={() => setShowMissions(true)}
+                title="Daily Missions"
+                aria-label="Daily Missions"
+              >
+                <Target size={16} />
+              </button>
+
+              <button
+                type="button"
+                className="showroom-back-btn"
+                style={{ padding: '8px 12px' }}
                 onClick={() => setShowLeaderboard(true)}
                 title="Leaderboard"
                 aria-label="View Leaderboard"
@@ -778,96 +936,197 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          {/* Bottom Card: Car Details, Stats, Steering Toggle & START RACE */}
+          {/* Bottom Card: Car Details, Stats, Mode, Steering & VISUAL / TUNING Tabs */}
           <div className="showroom-bottom-dock">
             <div className="showroom-car-meta">
               <div className="car-name-row">
                 <span className="car-brand-tag">HYPERCAR SHOWROOM</span>
                 <h3 className="showroom-car-name">{activeCar.name}</h3>
-              </div>
 
-              {/* Performance Stats */}
-              <div className="showroom-stats-row">
-                <div className="spec-item">
-                  <Gauge size={13} />
-                  <span>TOP SPEED</span>
-                  <strong>{activeCar.topSpeedKmh} <small>KM/H</small></strong>
-                </div>
-                <div className="spec-item">
-                  <Zap size={13} />
-                  <span>ACCELERATION</span>
-                  <strong>{activeCar.acceleration} <small>/10</small></strong>
-                </div>
-                <div className="spec-item">
-                  <Shield size={13} />
-                  <span>ARMOR</span>
-                  <strong>{activeCar.armor} <small>/10</small></strong>
-                </div>
-              </div>
-
-              {/* Mobile Steering Preference Selector (Phone Tilt vs Touch Pads) */}
-              <div className="showroom-steering-selector">
-                <span className="steering-sel-label">STEERING MODE:</span>
-                <div className="steering-toggle-capsule">
+                {/* Quick Tab Switcher: VISUAL vs TUNING */}
+                <div className="showroom-tabs-bar">
                   <button
                     type="button"
-                    className={`steer-opt-btn ${!tiltSteeringEnabled ? 'active' : ''}`}
-                    onClick={() => {
-                      if (tiltSteeringEnabled) toggleTiltSteering();
-                    }}
+                    className={`showroom-tab-btn ${showroomTab === 'VISUAL' ? 'active' : ''}`}
+                    onClick={() => { HapticsManager.buttonTap(); setShowroomTab('VISUAL'); }}
                   >
-                    <span>TOUCH BUTTONS</span>
+                    <Palette size={12} /> STYLE &amp; MODE
                   </button>
-
                   <button
                     type="button"
-                    className={`steer-opt-btn ${tiltSteeringEnabled ? 'active' : ''}`}
-                    onClick={() => {
-                      if (!tiltSteeringEnabled) toggleTiltSteering();
-                    }}
+                    className={`showroom-tab-btn ${showroomTab === 'TUNING' ? 'active' : ''}`}
+                    onClick={() => { HapticsManager.buttonTap(); setShowroomTab('TUNING'); }}
                   >
-                    <Smartphone size={13} />
-                    <span>PHONE TILT (BUTTONS GAYAB)</span>
+                    <Wrench size={12} /> TUNING UPGRADES
                   </button>
                 </div>
               </div>
 
-              {/* Supercar Paint & Neon Underglow Customizer */}
-              <div className="showroom-customizer-row">
-                <div className="customizer-group">
-                  <span className="customizer-label">PAINT:</span>
-                  <div className="color-swatches">
-                    {PAINT_COLORS.map(c => (
-                      <button
-                        key={c.hex}
-                        type="button"
-                        className={`color-swatch-btn ${activeCar.color.toLowerCase() === c.hex.toLowerCase() ? 'active' : ''}`}
-                        style={{ backgroundColor: c.hex }}
-                        onClick={() => handlePaintSelect(c.hex)}
-                        title={c.name}
-                        aria-label={`Select paint ${c.name}`}
-                      />
-                    ))}
+              {/* Effective Performance Stats */}
+              {(() => {
+                const eff = getEffectiveCarStats(activeCar);
+                return (
+                  <div className="showroom-stats-row">
+                    <div className="spec-item">
+                      <Gauge size={13} />
+                      <span>TOP SPEED</span>
+                      <strong>{eff.topSpeedKmh} <small>KM/H</small></strong>
+                    </div>
+                    <div className="spec-item">
+                      <Zap size={13} />
+                      <span>NOS MAX</span>
+                      <strong>{eff.nitroMaxSpeedKmh} <small>KM/H</small></strong>
+                    </div>
+                    <div className="spec-item">
+                      <Shield size={13} />
+                      <span>ARMOR HP</span>
+                      <strong>{eff.maxHp} <small>HP</small></strong>
+                    </div>
                   </div>
-                </div>
+                );
+              })()}
 
-                <div className="customizer-group">
-                  <span className="customizer-label">NEON:</span>
-                  <div className="color-swatches">
-                    {UNDERGLOW_COLORS.map(u => (
+              {showroomTab === 'VISUAL' ? (
+                <>
+                  {/* Mode + Steering + Auto-Gas Compact Controls */}
+                  <div className="showroom-steering-selector">
+                    <div className="steering-toggle-capsule">
+                      {(['PURSUIT', 'TWO_WAY', 'TIME_ATTACK'] as GameMode[]).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`steer-opt-btn ${selectedMode === m ? 'active' : ''}`}
+                          onClick={() => handleSelectMode(m)}
+                        >
+                          <span>{m === 'PURSUIT' ? '🚨 PURSUIT' : m === 'TWO_WAY' ? '↔️ 2-WAY' : '⏱️ SPRINT'}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="steering-toggle-capsule">
                       <button
-                        key={u.hex}
                         type="button"
-                        className={`color-swatch-btn ${activeCar.underglowColor.toLowerCase() === u.hex.toLowerCase() ? 'active' : ''}`}
-                        style={{ backgroundColor: u.hex, boxShadow: `0 0 8px ${u.hex}` }}
-                        onClick={() => handleUnderglowSelect(u.hex)}
-                        title={u.name}
-                        aria-label={`Select underglow ${u.name}`}
-                      />
-                    ))}
+                        className={`steer-opt-btn ${!tiltSteeringEnabled ? 'active' : ''}`}
+                        onClick={() => {
+                          if (tiltSteeringEnabled) toggleTiltSteering();
+                        }}
+                      >
+                        <span>TOUCH</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`steer-opt-btn ${tiltSteeringEnabled ? 'active' : ''}`}
+                        onClick={() => {
+                          if (!tiltSteeringEnabled) toggleTiltSteering();
+                        }}
+                      >
+                        <Smartphone size={12} />
+                        <span>TILT</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`steer-opt-btn ${stats.autoGasEnabled ? 'active' : ''}`}
+                        onClick={() => {
+                          HapticsManager.buttonTap();
+                          handleToggleAutoGas();
+                        }}
+                      >
+                        <span>AUTO-GAS</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Supercar Paint, Neon Underglow & Aero Spoiler */}
+                  <div className="showroom-customizer-row">
+                    <div className="customizer-group">
+                      <span className="customizer-label">PAINT:</span>
+                      <div className="color-swatches">
+                        {PAINT_COLORS.map(c => (
+                          <button
+                            key={c.hex}
+                            type="button"
+                            className={`color-swatch-btn ${activeCar.color.toLowerCase() === c.hex.toLowerCase() ? 'active' : ''}`}
+                            style={{ backgroundColor: c.hex }}
+                            onClick={() => handlePaintSelect(c.hex)}
+                            title={c.name}
+                            aria-label={`Select paint ${c.name}`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="customizer-group">
+                      <span className="customizer-label">NEON:</span>
+                      <div className="color-swatches">
+                        {UNDERGLOW_COLORS.map(u => (
+                          <button
+                            key={u.hex}
+                            type="button"
+                            className={`color-swatch-btn ${activeCar.underglowColor.toLowerCase() === u.hex.toLowerCase() ? 'active' : ''}`}
+                            style={{ backgroundColor: u.hex, boxShadow: `0 0 8px ${u.hex}` }}
+                            onClick={() => handleUnderglowSelect(u.hex)}
+                            title={u.name}
+                            aria-label={`Select underglow ${u.name}`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="customizer-group">
+                      <span className="customizer-label">WING:</span>
+                      <div className="spoiler-pills">
+                        {(['none', 'ducktail', 'gt'] as SpoilerStyle[]).map(sp => (
+                          <button
+                            key={sp}
+                            type="button"
+                            className={`spoiler-pill-btn ${(activeCar.spoilerStyle || 'none') === sp ? 'active' : ''}`}
+                            onClick={() => handleSpoilerSelect(sp)}
+                          >
+                            {sp.toUpperCase()}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                /* TUNING UPGRADES GRID (Lv 1-5) */
+                <div className="tuning-upgrades-grid">
+                  {([
+                    { key: 'engine', label: 'ENGINE' },
+                    { key: 'nitro', label: 'NITRO' },
+                    { key: 'handling', label: 'HANDLING' },
+                    { key: 'armor', label: 'ARMOR' },
+                  ] as const).map((item) => {
+                    const lvl = activeCar.upgrades?.[item.key] ?? 1;
+                    const cost = getUpgradeCost(lvl);
+                    const maxed = lvl >= 5;
+                    const canAfford = activeCar.unlocked && !maxed && stats.coins >= cost;
+                    return (
+                      <div key={item.key} className="tuning-card">
+                        <div className="tuning-card-top">
+                          <span className="tuning-name">{item.label}</span>
+                          <span className="tuning-lvl">LV {lvl}/5</span>
+                        </div>
+                        <div className="tuning-pips">
+                          {[1, 2, 3, 4, 5].map(n => (
+                            <span key={n} className={`tuning-pip ${n <= lvl ? 'filled' : ''}`} />
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!canAfford}
+                          className={`tuning-upgrade-btn ${maxed ? 'maxed' : canAfford ? 'ready' : 'locked'}`}
+                          onClick={() => handleUpgradeStat(item.key)}
+                        >
+                          <ArrowUpCircle size={12} />
+                          <span>{maxed ? 'MAXED' : `${cost}`}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
+              )}
             </div>
 
             {/* Action Button: UNLOCK or START RACE */}
@@ -920,8 +1179,11 @@ export const App: React.FC = () => {
             hud={hud}
             nearMissAlert={nearMissAlert}
             evadedBonus={evadedBonus}
+            actionBanner={actionBanner}
             onToggleWeather={() => engineRef.current?.toggleWeather()}
             onToggleAudio={toggleAudio}
+            onCycleCamera={handleCycleCamera}
+            onPause={handleTogglePause}
             isMuted={isMuted}
           />
 
@@ -934,12 +1196,13 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Smart Device Adaptive Touch Controls (Hidden on PC/Laptop, Left/Right Buttons Hidden on Tilt) */}
+          {/* Smart Device Adaptive Touch Controls */}
           <MobileControls
             onControlsChange={handleTouchControls}
             nitroPercent={hud.nitroPercent}
             isNitroActive={engineRef.current?.playerCar.isNitroActive || false}
             tiltSteeringEnabled={tiltSteeringEnabled}
+            autoGasEnabled={stats.autoGasEnabled}
             tiltAngle={hud.tiltAngle}
             steerAxis={hud.steerAxis}
             onCalibrateTilt={() => tiltManager.calibrate()}
@@ -950,6 +1213,39 @@ export const App: React.FC = () => {
 
       {/* Lazy Loaded Modals */}
       <Suspense fallback={null}>
+        {gameState === 'RACING' && isPaused && (
+          <PauseModal
+            graphicsQuality={stats.graphicsQuality}
+            cameraMode={stats.cameraMode}
+            autoGasEnabled={stats.autoGasEnabled}
+            synthwaveEnabled={stats.synthwaveEnabled}
+            audioVolume={stats.audioVolume}
+            sfxVolume={stats.sfxVolume}
+            onResume={handleTogglePause}
+            onRestart={() => {
+              setIsPaused(false);
+              launchQuickRace();
+            }}
+            onExitToGarage={() => {
+              setIsPaused(false);
+              engineRef.current?.stop();
+              setGameState('SELECT_CAR');
+            }}
+            onChangeQuality={handleChangeQuality}
+            onChangeCamera={handleChangeCamera}
+            onToggleAutoGas={handleToggleAutoGas}
+            onToggleSynthwave={handleToggleSynthwave}
+            onChangeAudioVolume={(v) => {
+              setStats(StorageManager.saveStats({ audioVolume: v }));
+              audioManager.setVolume(v);
+            }}
+            onChangeSfxVolume={(v) => {
+              setStats(StorageManager.saveStats({ sfxVolume: v }));
+              audioManager.setSfxVolume(v);
+            }}
+          />
+        )}
+
         {gameState === 'GAME_OVER' && summary && (
           <GameOverModal
             summary={summary}
@@ -957,6 +1253,14 @@ export const App: React.FC = () => {
             onOpenGarage={() => setGameState('SELECT_CAR')}
             onOpenTracks={() => setGameState('SELECT_TRACK')}
             onOpenLeaderboard={() => setShowLeaderboard(true)}
+            onOpenMissions={() => setShowMissions(true)}
+          />
+        )}
+
+        {showMissions && (
+          <MissionsModal
+            onClose={() => setShowMissions(false)}
+            onCoinsUpdated={(newCoins) => setStats(prev => ({ ...prev, coins: newCoins }))}
           />
         )}
 

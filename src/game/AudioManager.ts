@@ -42,6 +42,24 @@ export class AudioManager {
   private rainGain: GainNode | null = null;
   private isRainPlaying: boolean = false;
 
+  // Tunnel Echo Bus (0 KB Procedural Delay-Feedback Reverb)
+  private tunnelDelay: DelayNode | null = null;
+  private tunnelFeedback: GainNode | null = null;
+  private tunnelWetGain: GainNode | null = null;
+  private tunnelFilter: BiquadFilterNode | null = null;
+  private inTunnel: boolean = false;
+
+  // Sub-mixers for Engine vs SFX vs Synthwave Music
+  private engineMasterGain: GainNode | null = null;
+  private sfxGain: GainNode | null = null;
+  private synthGain: GainNode | null = null;
+  private synthEnabled: boolean = true;
+  private synthTimer: number | null = null;
+  private synthStep: number = 0;
+  private synthSpeedFactor: number = 0;
+  private engineVolScale: number = 0.8;
+  private sfxVolScale: number = 0.9;
+
   constructor() {
     // AudioContext will be initialized on first touch interaction
   }
@@ -57,6 +75,19 @@ export class AudioManager {
       this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : this.volume, this.ctx.currentTime);
       this.masterGain.connect(this.ctx.destination);
 
+      this.engineMasterGain = this.ctx.createGain();
+      this.engineMasterGain.gain.setValueAtTime(this.engineVolScale, this.ctx.currentTime);
+      this.engineMasterGain.connect(this.masterGain);
+
+      this.sfxGain = this.ctx.createGain();
+      this.sfxGain.gain.setValueAtTime(this.sfxVolScale, this.ctx.currentTime);
+      this.sfxGain.connect(this.masterGain);
+
+      this.synthGain = this.ctx.createGain();
+      this.synthGain.gain.setValueAtTime(0.18, this.ctx.currentTime);
+      this.synthGain.connect(this.masterGain);
+
+      this.setupTunnelEcho();
       this.setupEngineSound();
       this.setupNitroSound();
       this.setupSirenSound();
@@ -80,6 +111,61 @@ export class AudioManager {
     this.volume = Math.max(0, Math.min(1, vol));
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.volume, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public setEngineVolume(vol: number): void {
+    this.engineVolScale = Math.max(0, Math.min(1, vol));
+    if (this.engineMasterGain && this.ctx) {
+      this.engineMasterGain.gain.setTargetAtTime(this.engineVolScale, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public setSfxVolume(vol: number): void {
+    this.sfxVolScale = Math.max(0, Math.min(1, vol));
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(this.sfxVolScale, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public setSynthwaveEnabled(enabled: boolean): void {
+    this.synthEnabled = enabled;
+    if (!enabled) {
+      this.stopSynthwave();
+    }
+  }
+
+  public setTunnelEcho(inTunnel: boolean): void {
+    if (this.inTunnel === inTunnel) return;
+    this.inTunnel = inTunnel;
+    if (this.ctx && this.tunnelWetGain) {
+      this.tunnelWetGain.gain.setTargetAtTime(inTunnel ? 0.42 : 0.0, this.ctx.currentTime, 0.18);
+    }
+  }
+
+  private setupTunnelEcho(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      this.tunnelDelay = this.ctx.createDelay(0.5);
+      this.tunnelDelay.delayTime.setValueAtTime(0.11, this.ctx.currentTime);
+
+      this.tunnelFeedback = this.ctx.createGain();
+      this.tunnelFeedback.gain.setValueAtTime(0.38, this.ctx.currentTime);
+
+      this.tunnelFilter = this.ctx.createBiquadFilter();
+      this.tunnelFilter.type = 'lowpass';
+      this.tunnelFilter.frequency.setValueAtTime(1900, this.ctx.currentTime);
+
+      this.tunnelWetGain = this.ctx.createGain();
+      this.tunnelWetGain.gain.setValueAtTime(0, this.ctx.currentTime);
+
+      this.tunnelDelay.connect(this.tunnelFilter);
+      this.tunnelFilter.connect(this.tunnelFeedback);
+      this.tunnelFeedback.connect(this.tunnelDelay);
+      this.tunnelFilter.connect(this.tunnelWetGain);
+      this.tunnelWetGain.connect(this.masterGain);
+    } catch {
+      // fallback without echo
     }
   }
 
@@ -134,7 +220,10 @@ export class AudioManager {
     this.engineSubOsc.connect(this.engineFilter);
     this.engineFilter.connect(this.engineGain);
     this.engineGain.connect(engineMixer);
-    engineMixer.connect(this.masterGain);
+    engineMixer.connect(this.engineMasterGain || this.masterGain);
+    if (this.tunnelDelay) {
+      engineMixer.connect(this.tunnelDelay);
+    }
 
     this.engineOsc1.start();
     this.engineOsc2.start();
@@ -320,10 +409,13 @@ export class AudioManager {
       this.sirenPanner.pan.setValueAtTime(0, this.ctx.currentTime);
       this.sirenOsc.connect(this.sirenGain);
       this.sirenGain.connect(this.sirenPanner);
-      this.sirenPanner.connect(this.masterGain);
+      this.sirenPanner.connect(this.sfxGain || this.masterGain);
+      if (this.tunnelDelay) {
+        this.sirenPanner.connect(this.tunnelDelay);
+      }
     } else {
       this.sirenOsc.connect(this.sirenGain);
-      this.sirenGain.connect(this.masterGain);
+      this.sirenGain.connect(this.sfxGain || this.masterGain);
     }
 
     this.sirenOsc.start();
@@ -776,11 +868,193 @@ export class AudioManager {
     }
   }
 
+  // -------------------------------------------------------------
+  // Procedural Cyber Synthwave Beat Layer (0 KB Native Sequencer)
+  // -------------------------------------------------------------
+  public updateSynthwave(speedKmh: number, isRacing: boolean): void {
+    if (!this.ctx || !this.synthGain || !this.synthEnabled || !isRacing) {
+      if (this.synthTimer !== null) {
+        this.stopSynthwave();
+      }
+      return;
+    }
+    this.synthSpeedFactor = Math.min(1, Math.max(0, speedKmh / 300));
+    if (this.synthTimer === null) {
+      this.startSynthwave();
+    }
+  }
+
+  private startSynthwave(): void {
+    if (this.synthTimer !== null || !this.ctx || !this.synthGain) return;
+    const bassNotes = [55, 55, 65.41, 55, 73.42, 65.41, 55, 49]; // A1 C2 D2 G1 cyber pulse
+    const arpNotes = [220, 261.63, 329.63, 440, 329.63, 261.63, 293.66, 392.0];
+    this.synthStep = 0;
+
+    this.synthTimer = window.setInterval(() => {
+      if (!this.ctx || !this.synthGain || !this.synthEnabled || this.isMuted) return;
+      if (this.ctx.state !== 'running') return;
+      try {
+        const t = this.ctx.currentTime;
+        const step = this.synthStep % bassNotes.length;
+        this.synthStep++;
+
+        // Driving Synthwave Sub-Bass Pulse
+        const bassOsc = this.ctx.createOscillator();
+        const bassFilter = this.ctx.createBiquadFilter();
+        const bassGain = this.ctx.createGain();
+        bassOsc.type = 'sawtooth';
+        bassOsc.frequency.setValueAtTime(bassNotes[step], t);
+        bassFilter.type = 'lowpass';
+        bassFilter.frequency.setValueAtTime(220 + this.synthSpeedFactor * 480, t);
+        bassGain.gain.setValueAtTime(0.28, t);
+        bassGain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+        bassOsc.connect(bassFilter);
+        bassFilter.connect(bassGain);
+        bassGain.connect(this.synthGain);
+        bassOsc.start(t);
+        bassOsc.stop(t + 0.17);
+
+        // High-speed Cyber Arpeggio when cruising fast (>120 km/h)
+        if (this.synthSpeedFactor > 0.35 && step % 2 === 0) {
+          const arpOsc = this.ctx.createOscillator();
+          const arpGain = this.ctx.createGain();
+          arpOsc.type = 'triangle';
+          arpOsc.frequency.setValueAtTime(arpNotes[step], t);
+          arpGain.gain.setValueAtTime(0.11 * this.synthSpeedFactor, t);
+          arpGain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+          arpOsc.connect(arpGain);
+          arpGain.connect(this.synthGain);
+          arpOsc.start(t);
+          arpOsc.stop(t + 0.14);
+        }
+      } catch {
+        // ignore
+      }
+    }, 185);
+  }
+
+  public stopSynthwave(): void {
+    if (this.synthTimer !== null) {
+      clearInterval(this.synthTimer);
+      this.synthTimer = null;
+    }
+  }
+
+  public playScrape(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      const buf = this.getWhiteNoiseBuffer();
+      if (buf) {
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = buf;
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.setValueAtTime(1600, t);
+        filter.Q.setValueAtTime(2.5, t);
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.42, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.sfxGain || this.masterGain);
+        noise.start(t);
+        noise.stop(t + 0.27);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public playSpeedTrapFlash(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1760, t);
+      osc.frequency.setValueAtTime(2349.32, t + 0.06);
+      gain.gain.setValueAtTime(0.28, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      osc.connect(gain);
+      gain.connect(this.sfxGain || this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.24);
+    } catch {
+      // ignore
+    }
+  }
+
+  public playEmpBlast(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(480, t);
+      osc.frequency.exponentialRampToValueAtTime(42, t + 0.55);
+      gain.gain.setValueAtTime(0.5, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.58);
+      osc.connect(gain);
+      gain.connect(this.sfxGain || this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.6);
+    } catch {
+      // ignore
+    }
+  }
+
+  public playShieldPickup(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      [523.25, 659.25, 783.99].forEach((freq, idx) => {
+        const osc = this.ctx!.createOscillator();
+        const gain = this.ctx!.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t + idx * 0.05);
+        gain.gain.setValueAtTime(0.25, t + idx * 0.05);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.05 + 0.25);
+        osc.connect(gain);
+        gain.connect(this.sfxGain || this.masterGain!);
+        osc.start(t + idx * 0.05);
+        osc.stop(t + idx * 0.05 + 0.27);
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  public playCheckpoint(): void {
+    if (!this.ctx || !this.masterGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      [659.25, 987.77, 1318.51].forEach((freq, idx) => {
+        const osc = this.ctx!.createOscillator();
+        const gain = this.ctx!.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t + idx * 0.055);
+        gain.gain.setValueAtTime(0.32, t + idx * 0.055);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.055 + 0.3);
+        osc.connect(gain);
+        gain.connect(this.sfxGain || this.masterGain!);
+        osc.start(t + idx * 0.055);
+        osc.stop(t + idx * 0.055 + 0.32);
+      });
+    } catch {
+      // ignore
+    }
+  }
+
   /**
    * Immediately silence all ongoing game sounds (engine, nitro, siren, skid, rain)
    * Called on crash, busted, game over, or navigation back to garage/menu
    */
   public stopAllGameSounds(): void {
+    this.stopSynthwave();
+    this.setTunnelEcho(false);
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
 

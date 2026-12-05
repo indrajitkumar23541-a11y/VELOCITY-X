@@ -29,9 +29,6 @@ export const RainScreenOverlay: React.FC<RainScreenOverlayProps> = ({
                 <stop offset="45%" stopColor="#88ccff" stopOpacity="0.4" />
                 <stop offset="100%" stopColor="#08101a" stopOpacity="0.7" />
               </radialGradient>
-              <filter id="dropBlur">
-                <feGaussianBlur stdDeviation="0.2" />
-              </filter>
             </defs>
 
             {/* Scattered Condensation Droplets */}

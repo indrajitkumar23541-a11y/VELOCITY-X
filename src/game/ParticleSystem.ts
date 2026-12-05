@@ -29,8 +29,9 @@ function createSoftGlowTexture(size = 64): THREE.CanvasTexture {
 }
 
 export class ParticleSystem {
-  private maxParticles = 200;
+  private maxParticles = 80;
   private particles: Particle[] = [];
+  private cursor = 0;
   private glowTexture: THREE.CanvasTexture;
   private scene: THREE.Scene;
 
@@ -49,7 +50,7 @@ export class ParticleSystem {
       });
       const sprite = new THREE.Sprite(mat);
       sprite.scale.set(0, 0, 1);
-      sprite.position.set(0, -999, 0);
+      sprite.visible = false;
       scene.add(sprite);
 
       this.particles.push({
@@ -125,10 +126,19 @@ export class ParticleSystem {
     endScale: number,
     lifeTime: number
   ): void {
-    const p = this.particles.find(pt => !pt.active);
+    let p: Particle | null = null;
+    for (let i = 0; i < this.maxParticles; i++) {
+      const idx = (this.cursor + i) % this.maxParticles;
+      if (!this.particles[idx].active) {
+        p = this.particles[idx];
+        this.cursor = (idx + 1) % this.maxParticles;
+        break;
+      }
+    }
     if (!p) return;
 
     p.active = true;
+    p.mesh.visible = true;
     p.mesh.position.set(x, y, z);
     p.velocity.set(vx, vy, vz);
     (p.mesh.material as THREE.SpriteMaterial).color.setHex(hexColor);
@@ -141,18 +151,14 @@ export class ParticleSystem {
   }
 
   public update(delta: number): void {
-    for (const p of this.particles) {
-      if (!p.active) {
-        p.mesh.position.y = -999;
-        continue;
-      }
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i];
+      if (!p.active) continue;
 
       p.life -= delta;
       if (p.life <= 0) {
         p.active = false;
-        p.mesh.position.y = -999;
-        (p.mesh.material as THREE.SpriteMaterial).opacity = 0;
-        p.mesh.scale.set(0, 0, 1);
+        p.mesh.visible = false;
         continue;
       }
 

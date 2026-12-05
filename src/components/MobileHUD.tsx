@@ -1,14 +1,39 @@
 // VELOCITY X - Premium AAA Esports Racing Cockpit HUD
 import React, { useEffect, useState } from 'react';
 import { HUDData } from '../game/Engine';
-import { Zap, Flame, ShieldAlert, Award, Smartphone, CloudRain, Moon, Volume2, VolumeX } from 'lucide-react';
+import {
+  Zap,
+  Flame,
+  ShieldAlert,
+  Award,
+  Smartphone,
+  CloudRain,
+  Moon,
+  Volume2,
+  VolumeX,
+  Pause,
+  Camera,
+  Shield,
+  Clock,
+  Wind,
+} from 'lucide-react';
+
+interface ActionBannerData {
+  title: string;
+  subtitle: string;
+  color: 'cyan' | 'gold' | 'green' | 'purple' | 'amber';
+  id: number;
+}
 
 interface MobileHUDProps {
   hud: HUDData;
   nearMissAlert: { text: string; combo: number; id: number } | null;
   evadedBonus: number | null;
+  actionBanner?: ActionBannerData | null;
   onToggleWeather?: () => void;
   onToggleAudio?: () => void;
+  onCycleCamera?: () => void;
+  onPause?: () => void;
   isMuted?: boolean;
 }
 
@@ -16,8 +41,11 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
   hud,
   nearMissAlert,
   evadedBonus,
+  actionBanner,
   onToggleWeather,
   onToggleAudio,
+  onCycleCamera,
+  onPause,
   isMuted = false,
 }) => {
   const [pulseNearMiss, setPulseNearMiss] = useState(false);
@@ -30,13 +58,13 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
     }
   }, [nearMissAlert]);
 
-  // Speedometer needle / progress calculation (0 to 320 km/h)
-  const speedRatio = Math.min(1, hud.speedKmh / 300);
+  const speedRatio = Math.min(1, hud.speedKmh / 350);
   const rpmRatio = Math.min(1, Math.max(0, (hud.rpm - 800) / 7700));
+  const hpPercent = Math.max(0, Math.min(100, Math.round((hud.hp / Math.max(1, hud.maxHp)) * 100)));
 
   return (
     <div className="mobile-hud-root">
-      {/* 1. POLICE PURSUIT SCREEN VIGNETTE & BANNER */}
+      {/* 1. POLICE PURSUIT SCREEN VIGNETTE & HEAT BANNER */}
       {hud.pursuitActive && (
         <div
           className="police-strobe-vignette"
@@ -49,7 +77,9 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         >
           <div className="pursuit-banner">
             <ShieldAlert size={16} className="strobe-icon" />
-            <span>POLICE PURSUIT — WEAVE TRAFFIC TO EVADE!</span>
+            <span>
+              HEAT {'★'.repeat(hud.heatLevel)}{'☆'.repeat(Math.max(0, 5 - hud.heatLevel))} — {hud.empStunActive ? 'EMP STUNNED!' : 'WEAVE TRAFFIC TO EVADE!'}
+            </span>
             <ShieldAlert size={16} className="strobe-icon" />
           </div>
         </div>
@@ -68,6 +98,14 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         </div>
       )}
 
+      {/* 2.5 DYNAMIC ACTION BANNER (Speed Traps, Pickups, Checkpoints, Scrapes) */}
+      {actionBanner && (
+        <div className={`hud-action-banner banner-${actionBanner.color}`}>
+          <span className="banner-title">{actionBanner.title}</span>
+          <span className="banner-sub">{actionBanner.subtitle}</span>
+        </div>
+      )}
+
       {/* 3. NEAR-MISS ELECTRIC ALERT POPUP */}
       {nearMissAlert && pulseNearMiss && (
         <div className="near-miss-alert">
@@ -81,7 +119,7 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         </div>
       )}
 
-      {/* 3.5 DANGER PROXIMITY HAZARD WARNING (Early Left/Right Swerve Cue) */}
+      {/* 3.5 DANGER PROXIMITY HAZARD WARNING */}
       {hud.proximityWarning && (
         <div
           className={`proximity-hazard-overlay ${hud.proximityWarning.lane.toLowerCase()}-hazard ${
@@ -108,13 +146,68 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         </div>
       )}
 
-      {/* 4. TOP-LEFT STATS CLUSTER (Flanking Rearview Mirror) */}
+      {/* 3.8 WRONG-WAY 2X & SLIPSTREAM BADGES */}
+      <div className="hud-dynamic-chips">
+        {hud.isWrongWay && (
+          <div className="hud-chip wrong-way-chip">
+            <span>⚠️ WRONG WAY 2X SCORE</span>
+          </div>
+        )}
+        {hud.isSlipstreaming && (
+          <div className="hud-chip slipstream-chip">
+            <Wind size={12} />
+            <span>SLIPSTREAM +NOS</span>
+          </div>
+        )}
+        {hud.shieldActive && (
+          <div className="hud-chip shield-chip">
+            <Shield size={12} />
+            <span>SHIELD ON</span>
+          </div>
+        )}
+        {hud.magnetActive && (
+          <div className="hud-chip magnet-chip">
+            <span>🧲 2X MAGNET</span>
+          </div>
+        )}
+        {hud.inTunnel && (
+          <div className="hud-chip tunnel-chip">
+            <span>🚇 TUNNEL ECHO</span>
+          </div>
+        )}
+      </div>
+
+      {/* 4. TOP-LEFT STATS CLUSTER */}
       <div className="top-hud-left">
         <div className="stat-card distance-card">
           <span className="stat-label">DISTANCE</span>
           <span className="stat-value">
             {hud.distanceMeters.toLocaleString()} <small>M</small>
           </span>
+        </div>
+
+        {/* Time Attack Countdown */}
+        {hud.mode === 'TIME_ATTACK' && (
+          <div className={`stat-card timer-card ${hud.timeRemaining <= 12 ? 'timer-low' : ''}`}>
+            <span className="stat-label">
+              <Clock size={10} /> TIME
+            </span>
+            <span className="stat-value">{hud.timeRemaining}s</span>
+          </div>
+        )}
+
+        {/* Car Armor / HP Bar */}
+        <div className="stat-card hp-card">
+          <div className="hp-top">
+            <span className="stat-label">ARMOR</span>
+            <span className="hp-pct">{hpPercent}%</span>
+          </div>
+          <div className="hp-bar-track">
+            <div
+              className={`hp-bar-fill ${hpPercent <= 35 ? 'critical' : ''}`}
+              style={{ width: `${hpPercent}%` }}
+            />
+          </div>
         </div>
 
         {hud.combo > 1 && (
@@ -131,7 +224,7 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         )}
       </div>
 
-      {/* 5. TOP-RIGHT STATS CLUSTER (Flanking Rearview Mirror) */}
+      {/* 5. TOP-RIGHT STATS CLUSTER */}
       <div className="top-hud-right">
         <div className="stat-card score-card">
           <span className="stat-label">SCORE</span>
@@ -160,6 +253,19 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
           <span className="weather-hud-text">{hud.weather}</span>
         </div>
 
+        {onCycleCamera && (
+          <button
+            type="button"
+            className="stat-card audio-hud-btn camera-hud-btn"
+            onClick={onCycleCamera}
+            title={`Camera Angle: ${hud.cameraMode} (or press 'V')`}
+            aria-label="Cycle Camera Angle"
+          >
+            <Camera size={13} className="audio-hud-icon" />
+            <span className="cam-mode-tag">{hud.cameraMode}</span>
+          </button>
+        )}
+
         {onToggleAudio && (
           <button
             type="button"
@@ -171,6 +277,18 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
             {isMuted ? <VolumeX size={13} className="audio-hud-icon muted" /> : <Volume2 size={13} className="audio-hud-icon" />}
           </button>
         )}
+
+        {onPause && (
+          <button
+            type="button"
+            className="stat-card audio-hud-btn pause-hud-btn"
+            onClick={onPause}
+            title="Pause Race (or press 'P' / 'Esc')"
+            aria-label="Pause Race"
+          >
+            <Pause size={14} className="audio-hud-icon" />
+          </button>
+        )}
       </div>
 
       {/* 6. BOTTOM-LEFT SPEEDOMETER & TACHOMETER INSTRUMENT WIDGET */}
@@ -178,7 +296,6 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         <div className="speedometer-widget">
           <div className="radial-speed-track">
             <svg viewBox="0 0 100 100" className="radial-svg">
-              {/* Background Arc */}
               <circle
                 cx="50"
                 cy="50"
@@ -190,7 +307,6 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
                 strokeDashoffset="33"
                 strokeLinecap="round"
               />
-              {/* Active Colored Arc */}
               <circle
                 cx="50"
                 cy="50"
@@ -212,14 +328,12 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
               </defs>
             </svg>
 
-            {/* Central Digital Readout */}
             <div className="speed-center-readout">
               <span className="digital-speed">{hud.speedKmh}</span>
               <span className="unit-label">KM/H</span>
             </div>
           </div>
 
-          {/* Gear & RPM Bar */}
           <div className="gear-rpm-bar">
             <div className="gear-badge">
               <span className="gear-sub">GEAR</span>
@@ -233,7 +347,6 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
             </div>
           </div>
 
-          {/* Gyro Tilt Sensor Status Chip */}
           {hud.tiltActive && (
             <div className="hud-gyro-chip">
               <Smartphone size={10} className="hud-gyro-icon" />
@@ -260,14 +373,15 @@ export const MobileHUD: React.FC<MobileHUDProps> = ({
         </div>
       </div>
 
-      {/* 8. DESKTOP KEYBOARD CONTROLS GUIDE (Non-obtrusive center-bottom bar) */}
+      {/* 8. DESKTOP KEYBOARD CONTROLS GUIDE */}
       <div className="desktop-hud-key-guide">
-        <span className="key-chip"><kbd>W</kbd> / <kbd>↑</kbd> GAS</span>
-        <span className="key-chip"><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> STEER</span>
-        <span className="key-chip"><kbd>S</kbd> / <kbd>SPACE</kbd> BRAKE</span>
+        <span className="key-chip"><kbd>W</kbd>/<kbd>↑</kbd> GAS</span>
+        <span className="key-chip"><kbd>A</kbd><kbd>D</kbd> STEER</span>
+        <span className="key-chip"><kbd>SPACE</kbd> BRAKE</span>
         <span className="key-chip"><kbd>SHIFT</kbd> NOS</span>
-        <span className="key-chip"><kbd>C</kbd> WEATHER</span>
-        <span className="key-chip"><kbd>M</kbd> MUTE</span>
+        <span className="key-chip"><kbd>V</kbd> CAM</span>
+        <span className="key-chip"><kbd>C</kbd> RAIN</span>
+        <span className="key-chip"><kbd>P</kbd> PAUSE</span>
       </div>
     </div>
   );

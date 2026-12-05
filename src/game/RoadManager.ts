@@ -1,5 +1,6 @@
-// VELOCITY X - Photorealistic PBR Highway & Night City Metropolis Engine
+// VELOCITY X - Photorealistic PBR Highway & Night City Metropolis Engine (Merged Draw-Call Optimized)
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export class RoadManager {
   private scene: THREE.Scene;
@@ -28,12 +29,39 @@ export class RoadManager {
   private neonSignMaterials: THREE.MeshBasicMaterial[] = [];
   private vmsSignMaterials: THREE.MeshBasicMaterial[] = [];
 
+  // Shared Streetlamp, Truss & Beacon Materials (Reused & Merged for <45 Draw Calls)
+  private lampMastMat: THREE.MeshStandardMaterial;
+  private lampHeadMat: THREE.MeshStandardMaterial;
+  private lampLensMat: THREE.MeshBasicMaterial;
+  private lampPoolMat: THREE.MeshBasicMaterial;
+  private beaconMatRed: THREE.MeshBasicMaterial;
+  private beaconMatCyan: THREE.MeshBasicMaterial;
+  private trussMat: THREE.MeshStandardMaterial;
+
   // 1,000m Founder Hoarding Structure (Indrajit Kumar)
   private founderGantry: THREE.Group;
   private founderBillboardMat: THREE.MeshStandardMaterial;
   private nextFounderZ: number = 1000;
   private lastAnnouncedKm: number = 0;
   public onFounderMilestone?: (milestoneMeters: number) => void;
+
+  // Cyber Highway Tunnel (Triggers Procedural Echo Reverb)
+  private tunnelGroup: THREE.Group;
+  private tunnelLength: number = 110;
+  private nextTunnelZ: number = 650;
+
+  // Speed Trap Radar Gate (Every 420m)
+  private speedTrapGroup: THREE.Group;
+  private nextSpeedTrapZ: number = 420;
+  private lastTriggeredTrapZ: number = -1;
+  public onSpeedTrap?: () => void;
+
+  // Time Attack Checkpoint Gate (Every 1,000m in TIME_ATTACK)
+  private checkpointGroup: THREE.Group;
+  private nextCheckpointZ: number = 1000;
+  private lastTriggeredCheckpointZ: number = -1;
+  public isTimeAttackMode: boolean = false;
+  public onCheckpoint?: () => void;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -157,6 +185,20 @@ export class RoadManager {
       transparent: true,
     });
 
+    this.lampMastMat = new THREE.MeshStandardMaterial({ color: 0x303947, metalness: 0.88, roughness: 0.25 });
+    this.lampHeadMat = new THREE.MeshStandardMaterial({ color: 0x181f2b, metalness: 0.9 });
+    this.lampLensMat = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    this.lampPoolMat = new THREE.MeshBasicMaterial({
+      color: 0x00f3ff,
+      transparent: true,
+      opacity: 0.14,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.beaconMatRed = new THREE.MeshBasicMaterial({ color: 0xff0033 });
+    this.beaconMatCyan = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    this.trussMat = new THREE.MeshStandardMaterial({ color: 0x242d3c, metalness: 0.85, roughness: 0.35 });
+
     // 3. Dynamic Overhead Highway Matrix VMS Signs
     this.createVMSMaterials();
 
@@ -177,6 +219,20 @@ export class RoadManager {
     this.founderGantry = this.createFounderGantry();
     this.founderGantry.position.set(0, 0, this.nextFounderZ);
     this.scene.add(this.founderGantry);
+
+    // 5.5 Cyber Neon Tunnel, Speed Trap Gate, and Time Attack Checkpoint Gate
+    this.tunnelGroup = this.createCyberTunnel();
+    this.tunnelGroup.position.set(0, 0, this.nextTunnelZ);
+    this.scene.add(this.tunnelGroup);
+
+    this.speedTrapGroup = this.createSpeedTrapGate();
+    this.speedTrapGroup.position.set(0, 0, this.nextSpeedTrapZ);
+    this.scene.add(this.speedTrapGroup);
+
+    this.checkpointGroup = this.createCheckpointGate();
+    this.checkpointGroup.position.set(0, 0, this.nextCheckpointZ);
+    this.checkpointGroup.visible = false;
+    this.scene.add(this.checkpointGroup);
 
     // 6. Build Highway Segments & Realistic City Skyline
     this.buildHighwaySegments();
@@ -828,7 +884,7 @@ export class RoadManager {
     for (let i = 0; i < this.totalSegments; i++) {
       const segment = new THREE.Group();
       const zPos = i * this.segmentLength - 40;
-      segment.position.set(0, 0, zPos);
+      segment.position.set(0, 0, 0);
 
       // 1. Reflective PBR Asphalt Highway Deck with Bump & Roughness Maps
       const roadMesh = new THREE.Mesh(roadGeom, this.asphaltMaterial);
@@ -954,9 +1010,54 @@ export class RoadManager {
       // 10. Multi-Tiered Realistic Architectural Skyscrapers & Helipads
       this.attachCityBuildingsToSegment(segment, i);
 
+      // 11. Merge all static meshes in this segment by material (~180 draw calls -> ~15)
+      this.mergeSegmentByMaterial(segment);
+      segment.position.set(0, 0, zPos);
+
       this.scene.add(segment);
       this.roadSegments.push(segment);
     }
+  }
+
+  private mergeSegmentByMaterial(segment: THREE.Group): void {
+    segment.updateMatrixWorld(true);
+    const byMat = new Map<THREE.Material, THREE.BufferGeometry[]>();
+    const toRemove: THREE.Object3D[] = [...segment.children];
+
+    segment.traverse((child) => {
+      if (child instanceof THREE.Mesh && child.geometry) {
+        const mat = Array.isArray(child.material) ? child.material[0] : child.material;
+        if (!mat) return;
+        const cloned = child.geometry.index ? child.geometry.toNonIndexed() : child.geometry.clone();
+        cloned.applyMatrix4(child.matrixWorld);
+        if (!cloned.attributes.uv) {
+          const count = cloned.attributes.position.count;
+          cloned.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+        }
+        let list = byMat.get(mat);
+        if (!list) {
+          list = [];
+          byMat.set(mat, list);
+        }
+        list.push(cloned);
+      }
+    });
+
+    for (const c of toRemove) {
+      segment.remove(c);
+    }
+
+    byMat.forEach((geoms, mat) => {
+      const merged = mergeGeometries(geoms, false);
+      for (const g of geoms) g.dispose();
+      if (merged) {
+        const mesh = new THREE.Mesh(merged, mat);
+        if (mat === this.asphaltMaterial) {
+          mesh.receiveShadow = true;
+        }
+        segment.add(mesh);
+      }
+    });
   }
 
   // =========================================================================
@@ -965,50 +1066,35 @@ export class RoadManager {
   private createModernStreetLamp(flipped = false): THREE.Group {
     const lamp = new THREE.Group();
 
-    const mastMat = new THREE.MeshStandardMaterial({
-      color: 0x303947,
-      metalness: 0.88,
-      roughness: 0.25,
-    });
-
     // Tapered Octagonal Steel Mast
-    const mastGeom = new THREE.CylinderGeometry(0.14, 0.22, 9.2, 8);
-    const mast = new THREE.Mesh(mastGeom, mastMat);
+    const mastGeom = new THREE.CylinderGeometry(0.14, 0.22, 9.2, 6);
+    const mast = new THREE.Mesh(mastGeom, this.lampMastMat);
     mast.position.y = 4.6;
     lamp.add(mast);
 
     // Overhanging Cantilever Curved Arm
-    const armGeom = new THREE.CylinderGeometry(0.09, 0.14, 3.8, 8);
+    const armGeom = new THREE.CylinderGeometry(0.09, 0.14, 3.8, 6);
     armGeom.rotateZ(flipped ? -Math.PI / 3.4 : Math.PI / 3.4);
-    const arm = new THREE.Mesh(armGeom, mastMat);
+    const arm = new THREE.Mesh(armGeom, this.lampMastMat);
     arm.position.set(flipped ? -1.4 : 1.4, 9.0, 0);
     lamp.add(arm);
 
     // Dual Aerodynamic LED Luminaire Head
     const headGeom = new THREE.BoxGeometry(1.2, 0.18, 0.55);
-    const headMat = new THREE.MeshStandardMaterial({ color: 0x181f2b, metalness: 0.9 });
-    const head = new THREE.Mesh(headGeom, headMat);
+    const head = new THREE.Mesh(headGeom, this.lampHeadMat);
     head.position.set(flipped ? -2.6 : 2.6, 9.7, 0);
     lamp.add(head);
 
     // Glowing LED Lens Array
     const lensGeom = new THREE.BoxGeometry(1.0, 0.08, 0.45);
-    const lensMat = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
-    const lens = new THREE.Mesh(lensGeom, lensMat);
+    const lens = new THREE.Mesh(lensGeom, this.lampLensMat);
     lens.position.set(flipped ? -2.6 : 2.6, 9.6, 0);
     lamp.add(lens);
 
     // Soft Oval Ground Light Pool Decal on Asphalt
     const poolGeom = new THREE.PlaneGeometry(8.5, 9.5);
     poolGeom.rotateX(-Math.PI / 2);
-    const poolMat = new THREE.MeshBasicMaterial({
-      color: 0x00f3ff,
-      transparent: true,
-      opacity: 0.14,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const pool = new THREE.Mesh(poolGeom, poolMat);
+    const pool = new THREE.Mesh(poolGeom, this.lampPoolMat);
     pool.position.set(flipped ? -3.0 : 3.0, 0.02, 0);
     lamp.add(pool);
 
@@ -1020,12 +1106,7 @@ export class RoadManager {
   // =========================================================================
   private createOverheadVMSGantry(index: number): THREE.Group {
     const gantry = new THREE.Group();
-
-    const trussMat = new THREE.MeshStandardMaterial({
-      color: 0x242d3c,
-      metalness: 0.85,
-      roughness: 0.35,
-    });
+    const trussMat = this.trussMat;
 
     // Space-frame cross beam spanning 21m across the highway
     const beam = new THREE.Mesh(new THREE.BoxGeometry(21, 0.7, 0.7), trussMat);
@@ -1115,8 +1196,8 @@ export class RoadManager {
     const boxGeom = new THREE.BoxGeometry(1, 1, 1);
     const cylGeom = new THREE.CylinderGeometry(0.12, 0.25, 12, 6);
 
-    const beaconMatRed = new THREE.MeshBasicMaterial({ color: 0xff0033 });
-    const beaconMatCyan = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    const beaconMatRed = this.beaconMatRed;
+    const beaconMatCyan = this.beaconMatCyan;
 
     for (let side = -1; side <= 1; side += 2) {
       for (let b = 0; b < buildingsPerSide; b++) {
@@ -1197,6 +1278,113 @@ export class RoadManager {
     }
   }
 
+  private createCyberTunnel(): THREE.Group {
+    const tunnel = new THREE.Group();
+    const len = this.tunnelLength;
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: 0x0d1422,
+      roughness: 0.45,
+      metalness: 0.65,
+    });
+    const stripCyan = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    const stripAmber = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+
+    // Left & Right Concrete Tunnel Walls
+    const wallGeom = new THREE.BoxGeometry(1.2, 7.6, len);
+    const leftWall = new THREE.Mesh(wallGeom, wallMat);
+    leftWall.position.set(-10.4, 3.8, len / 2);
+    tunnel.add(leftWall);
+
+    const rightWall = new THREE.Mesh(wallGeom, wallMat);
+    rightWall.position.set(10.4, 3.8, len / 2);
+    tunnel.add(rightWall);
+
+    // Overhead Tunnel Roof Slab
+    const roofGeom = new THREE.BoxGeometry(22.0, 0.8, len);
+    const roof = new THREE.Mesh(roofGeom, wallMat);
+    roof.position.set(0, 7.6, len / 2);
+    tunnel.add(roof);
+
+    // Neon Ceiling Light Strips every 14m
+    const lightGeom = new THREE.BoxGeometry(14.0, 0.14, 1.4);
+    for (let z = 8; z < len; z += 14) {
+      const mat = Math.floor(z / 14) % 2 === 0 ? stripCyan : stripAmber;
+      const strip = new THREE.Mesh(lightGeom, mat);
+      strip.position.set(0, 7.12, z);
+      tunnel.add(strip);
+    }
+
+    return tunnel;
+  }
+
+  private createSpeedTrapGate(): THREE.Group {
+    const gate = new THREE.Group();
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.85, roughness: 0.3 });
+    const laserMat = new THREE.MeshBasicMaterial({ color: 0xffaa00, transparent: true, opacity: 0.75 });
+
+    const pillarGeom = new THREE.BoxGeometry(0.45, 5.6, 0.45);
+    const leftP = new THREE.Mesh(pillarGeom, frameMat);
+    leftP.position.set(-9.0, 2.8, 0);
+    gate.add(leftP);
+
+    const rightP = new THREE.Mesh(pillarGeom, frameMat);
+    rightP.position.set(9.0, 2.8, 0);
+    gate.add(rightP);
+
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(18.6, 0.5, 0.6), frameMat);
+    beam.position.set(0, 5.5, 0);
+    gate.add(beam);
+
+    // Glowing Radar Laser Strip
+    const laser = new THREE.Mesh(new THREE.BoxGeometry(17.4, 0.12, 0.12), laserMat);
+    laser.position.set(0, 5.15, 0.25);
+    gate.add(laser);
+
+    return gate;
+  }
+
+  private createCheckpointGate(): THREE.Group {
+    const gate = new THREE.Group();
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.85, roughness: 0.25 });
+    const neonMat = new THREE.MeshBasicMaterial({ color: 0x00ff88 });
+
+    const pillarGeom = new THREE.BoxGeometry(0.55, 6.2, 0.55);
+    const leftP = new THREE.Mesh(pillarGeom, frameMat);
+    leftP.position.set(-9.2, 3.1, 0);
+    gate.add(leftP);
+
+    const rightP = new THREE.Mesh(pillarGeom, frameMat);
+    rightP.position.set(9.2, 3.1, 0);
+    gate.add(rightP);
+
+    const topBar = new THREE.Mesh(new THREE.BoxGeometry(19.0, 0.65, 0.7), frameMat);
+    topBar.position.set(0, 6.1, 0);
+    gate.add(topBar);
+
+    const neonBar = new THREE.Mesh(new THREE.BoxGeometry(17.8, 0.22, 0.2), neonMat);
+    neonBar.position.set(0, 5.7, 0.3);
+    gate.add(neonBar);
+
+    const sideStripGeom = new THREE.BoxGeometry(0.18, 5.8, 0.18);
+    const leftStrip = new THREE.Mesh(sideStripGeom, neonMat);
+    leftStrip.position.set(-8.9, 2.9, 0.2);
+    gate.add(leftStrip);
+    const rightStrip = new THREE.Mesh(sideStripGeom, neonMat);
+    rightStrip.position.set(8.9, 2.9, 0.2);
+    gate.add(rightStrip);
+
+    return gate;
+  }
+
+  public setTimeAttackMode(enabled: boolean): void {
+    this.isTimeAttackMode = enabled;
+    this.checkpointGroup.visible = enabled;
+  }
+
+  public isInsideTunnel(playerZ: number): boolean {
+    return playerZ >= this.nextTunnelZ && playerZ <= this.nextTunnelZ + this.tunnelLength;
+  }
+
   public reset(startZ: number = 0): void {
     for (let i = 0; i < this.roadSegments.length; i++) {
       const zPos = startZ + (i * this.segmentLength - 40);
@@ -1207,6 +1395,19 @@ export class RoadManager {
     this.nextFounderZ = Math.floor(startZ / 1000) * 1000 + 1000;
     this.founderGantry.position.set(0, 0, this.nextFounderZ);
     this.lastAnnouncedKm = Math.floor(startZ / 1000);
+
+    // Reset Tunnel, Speed Trap & Checkpoint
+    this.nextTunnelZ = startZ + 650;
+    this.tunnelGroup.position.set(0, 0, this.nextTunnelZ);
+
+    this.nextSpeedTrapZ = startZ + 420;
+    this.lastTriggeredTrapZ = -1;
+    this.speedTrapGroup.position.set(0, 0, this.nextSpeedTrapZ);
+
+    this.nextCheckpointZ = startZ + 1000;
+    this.lastTriggeredCheckpointZ = -1;
+    this.checkpointGroup.position.set(0, 0, this.nextCheckpointZ);
+    this.checkpointGroup.visible = this.isTimeAttackMode;
   }
 
   public update(playerZ: number): void {
@@ -1214,6 +1415,34 @@ export class RoadManager {
     for (const segment of this.roadSegments) {
       while (segment.position.z < playerZ - this.segmentLength * 1.5) {
         segment.position.z += totalRoadSpan;
+      }
+    }
+
+    // Wrap Cyber Tunnel every 1,400m
+    if (playerZ > this.nextTunnelZ + this.tunnelLength + 40) {
+      this.nextTunnelZ += 1400;
+      this.tunnelGroup.position.set(0, 0, this.nextTunnelZ);
+    }
+
+    // Speed Trap trigger & wrap every 420m
+    if (playerZ >= this.nextSpeedTrapZ && this.lastTriggeredTrapZ !== this.nextSpeedTrapZ) {
+      this.lastTriggeredTrapZ = this.nextSpeedTrapZ;
+      this.onSpeedTrap?.();
+    }
+    if (playerZ > this.nextSpeedTrapZ + 45) {
+      this.nextSpeedTrapZ += 420;
+      this.speedTrapGroup.position.set(0, 0, this.nextSpeedTrapZ);
+    }
+
+    // Time Attack Checkpoint trigger & wrap every 1,000m
+    if (this.isTimeAttackMode) {
+      if (playerZ >= this.nextCheckpointZ && this.lastTriggeredCheckpointZ !== this.nextCheckpointZ) {
+        this.lastTriggeredCheckpointZ = this.nextCheckpointZ;
+        this.onCheckpoint?.();
+      }
+      if (playerZ > this.nextCheckpointZ + 45) {
+        this.nextCheckpointZ += 1000;
+        this.checkpointGroup.position.set(0, 0, this.nextCheckpointZ);
       }
     }
 
@@ -1287,6 +1516,20 @@ export class RoadManager {
         child.geometry?.dispose();
       }
     });
+    const extraGroups = [this.tunnelGroup, this.speedTrapGroup, this.checkpointGroup];
+    for (const grp of extraGroups) {
+      this.scene.remove(grp);
+      grp.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.geometry?.dispose();
+          if (Array.isArray(child.material)) {
+            child.material.forEach(m => m.dispose());
+          } else if (child.material) {
+            child.material.dispose();
+          }
+        }
+      });
+    }
 
     this.asphaltBumpTexture.dispose();
     this.asphaltRoughnessTexture.dispose();
@@ -1307,6 +1550,13 @@ export class RoadManager {
     this.helipadMaterial.dispose();
     this.founderBillboardMat.map?.dispose();
     this.founderBillboardMat.dispose();
+    this.lampMastMat.dispose();
+    this.lampHeadMat.dispose();
+    this.lampLensMat.dispose();
+    this.lampPoolMat.dispose();
+    this.beaconMatRed.dispose();
+    this.beaconMatCyan.dispose();
+    this.trussMat.dispose();
 
     for (const mat of this.neonSignMaterials) {
       mat.map?.dispose();

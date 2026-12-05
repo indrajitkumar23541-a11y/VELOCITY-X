@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { CarConfig } from './Storage';
+import { CarConfig, SpoilerStyle, getEffectiveCarStats } from './Storage';
 import { RoadManager } from './RoadManager';
 
 // Setup shared Draco and GLTF Loaders for 60fps instant 3D model streaming
@@ -49,6 +49,15 @@ export class PlayerCar {
   public accelerationRate: number = 28; // km/h per second
   public maxSpeedKmh: number = 240;
   public nitroMaxSpeedKmh: number = 295;
+  public accelMultiplier: number = 1.0;
+  public handlingMultiplier: number = 1.0;
+  public nitroRechargeBonus: number = 0;
+  public maxHp: number = 100;
+  public currentHp: number = 100;
+  public shieldTimer: number = 0;
+  public invulnerableTimer: number = 0;
+  public isSlipstreaming: boolean = false;
+  public autoGasEnabled: boolean = false;
   public currentLaneX: number = 1.8; // start in lane 2
   public lateralVelocity: number = 0;
   public steeringInertia: number = 0;
@@ -61,6 +70,8 @@ export class PlayerCar {
 
   // Visual sub-meshes for animation & destruction
   private carRoot: THREE.Group | null = null;
+  private spoilerGroup: THREE.Group | null = null;
+  private shieldAuraMesh: THREE.Mesh;
   private carPaintMaterial: THREE.MeshPhysicalMaterial;
   private carbonMat: THREE.MeshStandardMaterial;
   private glassMat: THREE.MeshPhysicalMaterial;
@@ -95,8 +106,14 @@ export class PlayerCar {
 
   constructor(scene: THREE.Scene, config: CarConfig) {
     this.config = config;
-    this.maxSpeedKmh = config.topSpeedKmh;
-    this.nitroMaxSpeedKmh = config.topSpeedKmh * 1.22;
+    const eff = getEffectiveCarStats(config);
+    this.maxSpeedKmh = eff.topSpeedKmh;
+    this.nitroMaxSpeedKmh = eff.nitroMaxSpeedKmh;
+    this.accelMultiplier = eff.accelMultiplier;
+    this.handlingMultiplier = eff.handlingMultiplier;
+    this.maxHp = eff.maxHp;
+    this.currentHp = eff.maxHp;
+    this.nitroRechargeBonus = ((config.upgrades?.nitro ?? 1) - 1) * 1.4;
     this.mesh = new THREE.Group();
 
     // 4K High-End Automotive Metallic Flake Paint with Clearcoat
@@ -158,12 +175,29 @@ export class PlayerCar {
     this.underglowMesh.position.y = 0.04;
     this.mesh.add(this.underglowMesh);
 
-    this.underglowLight = new THREE.PointLight(new THREE.Color(config.underglowColor), 0.8, 4.0);
-    this.underglowLight.position.set(0, 0.25, 0);
-    this.mesh.add(this.underglowLight);
+    // Lightweight underglow light stub (avoids extra PointLight fragment shader cost per frame)
+    this.underglowLight = new THREE.PointLight(new THREE.Color(config.underglowColor), 0, 0.1);
+    this.underglowLight.visible = false;
+
+    // Energy Shield Aura Ring (visible when Shield Power-Up active)
+    const shieldGeom = new THREE.RingGeometry(1.75, 2.05, 32);
+    shieldGeom.rotateX(-Math.PI / 2);
+    const shieldMat = new THREE.MeshBasicMaterial({
+      color: 0x00ff88,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.shieldAuraMesh = new THREE.Mesh(shieldGeom, shieldMat);
+    this.shieldAuraMesh.position.y = 0.08;
+    this.shieldAuraMesh.visible = false;
+    this.mesh.add(this.shieldAuraMesh);
 
     // Build the initial 4K supercar 3D mesh
     this.buildSupercarModel();
+    this.applySpoiler(config.spoilerStyle || 'none');
     scene.add(this.mesh);
 
     // Initial position on highway
@@ -173,13 +207,69 @@ export class PlayerCar {
 
   public setCarConfig(config: CarConfig): void {
     const typeChanged = this.config.type !== config.type;
+    const spoilerChanged = (this.config.spoilerStyle || 'none') !== (config.spoilerStyle || 'none');
     this.config = config;
-    this.maxSpeedKmh = config.topSpeedKmh;
-    this.nitroMaxSpeedKmh = config.topSpeedKmh * 1.22;
+    const eff = getEffectiveCarStats(config);
+    this.maxSpeedKmh = eff.topSpeedKmh;
+    this.nitroMaxSpeedKmh = eff.nitroMaxSpeedKmh;
+    this.accelMultiplier = eff.accelMultiplier;
+    this.handlingMultiplier = eff.handlingMultiplier;
+    this.maxHp = eff.maxHp;
+    this.currentHp = Math.min(this.maxHp, this.currentHp);
+    this.nitroRechargeBonus = ((config.upgrades?.nitro ?? 1) - 1) * 1.4;
     this.setCustomization(config.color, config.underglowColor);
     if (typeChanged) {
       this.buildSupercarModel();
     }
+    if (typeChanged || spoilerChanged) {
+      this.applySpoiler(config.spoilerStyle || 'none');
+    }
+  }
+
+  public applySpoiler(style: SpoilerStyle): void {
+    if (this.spoilerGroup) {
+      this.mesh.remove(this.spoilerGroup);
+      this.spoilerGroup.traverse((child) => {
+        if (child instanceof THREE.Mesh && child.geometry) {
+          child.geometry.dispose();
+        }
+      });
+      this.spoilerGroup = null;
+    }
+    if (style === 'none') return;
+
+    const group = new THREE.Group();
+    if (style === 'gt') {
+      const wing = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.05, 0.42), this.carbonMat);
+      wing.position.set(0, 1.06, -2.08);
+      wing.castShadow = true;
+      group.add(wing);
+
+      const plateGeom = new THREE.BoxGeometry(0.04, 0.28, 0.46);
+      const plateL = new THREE.Mesh(plateGeom, this.carPaintMaterial);
+      plateL.position.set(-1.02, 1.04, -2.08);
+      group.add(plateL);
+      const plateR = new THREE.Mesh(plateGeom, this.carPaintMaterial);
+      plateR.position.set(1.02, 1.04, -2.08);
+      group.add(plateR);
+
+      const pylonGeom = new THREE.BoxGeometry(0.05, 0.38, 0.16);
+      const pylonL = new THREE.Mesh(pylonGeom, this.carbonMat);
+      pylonL.position.set(-0.52, 0.86, -2.02);
+      group.add(pylonL);
+      const pylonR = new THREE.Mesh(pylonGeom, this.carbonMat);
+      pylonR.position.set(0.52, 0.86, -2.02);
+      group.add(pylonR);
+    } else if (style === 'ducktail') {
+      const lip = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.16, 0.28), this.carPaintMaterial);
+      lip.position.set(0, 0.82, -2.14);
+      lip.rotation.x = 0.35;
+      lip.castShadow = true;
+      group.add(lip);
+    }
+
+    this.spoilerGroup = group;
+    this.mesh.add(this.spoilerGroup);
   }
 
   public setCustomization(color: string, underglowColor: string): void {
@@ -380,7 +470,7 @@ export class PlayerCar {
     scene.traverse((child) => {
       if (child instanceof THREE.Mesh) {
         child.castShadow = true;
-        child.receiveShadow = true;
+        child.receiveShadow = false;
 
         const name = (child.name || '').toLowerCase();
         const matName = child.material && 'name' in child.material ? ((child.material as THREE.Material).name || '').toLowerCase() : '';
@@ -444,18 +534,20 @@ export class PlayerCar {
     parent.add(lensR);
     this.headlightCones.push(lensL, lensR);
 
-    // ── Gentle forward road throw (Soft, no harsh road glare) ────────────
-    const spotL = new THREE.SpotLight(0xd0eeff, 1.2, 30, Math.PI / 10, 0.5, 1.8);
-    spotL.position.set(-0.72, 0.42, halfLen);
-    spotL.target.position.set(-0.72, -0.4, halfLen + 18);
-    parent.add(spotL);
-    parent.add(spotL.target);
-
-    const spotR = new THREE.SpotLight(0xd0eeff, 1.2, 30, Math.PI / 10, 0.5, 1.8);
-    spotR.position.set(0.72, 0.42, halfLen);
-    spotR.target.position.set(0.72, -0.4, halfLen + 18);
-    parent.add(spotR);
-    parent.add(spotR.target);
+    // ── Soft Additive Ground Headlight Throw (Zero SpotLight shader cost) ──
+    const beamGeom = new THREE.PlaneGeometry(3.4, 14);
+    beamGeom.rotateX(-Math.PI / 2);
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xd0eeff,
+      map: (this.underglowMesh.material as THREE.MeshBasicMaterial).map,
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const beamPlane = new THREE.Mesh(beamGeom, beamMat);
+    beamPlane.position.set(0, 0.03, halfLen + 7.2);
+    parent.add(beamPlane);
   }
 
   // =========================================================================
@@ -1021,31 +1113,51 @@ export class PlayerCar {
 
   public update(delta: number, controls: PlayerControls): void {
     if (this.isCrashed) {
+      this.shieldAuraMesh.visible = false;
+      this.mesh.visible = true;
       this.speedKmh = Math.max(0, this.speedKmh - 180 * delta);
       this.mesh.position.z += (this.speedKmh / 3.6) * delta;
       this.updateBounds();
       return;
     }
 
-    // 1. Throttle, Nitrous & Braking Dynamics
+    if (this.invulnerableTimer > 0) {
+      this.invulnerableTimer = Math.max(0, this.invulnerableTimer - delta);
+      this.mesh.visible = Math.floor(this.invulnerableTimer * 18) % 2 === 0;
+    } else {
+      this.mesh.visible = true;
+    }
+
+    if (this.shieldTimer > 0) {
+      this.shieldTimer = Math.max(0, this.shieldTimer - delta);
+      this.shieldAuraMesh.visible = true;
+      this.shieldAuraMesh.rotation.z += delta * 2.5;
+    } else {
+      this.shieldAuraMesh.visible = false;
+    }
+
+    // 1. Throttle, Nitrous, Auto-Gas, Slipstream & Braking Dynamics
+    const effectiveThrottle = controls.throttle || (this.autoGasEnabled && !controls.brake);
     this.isBraking = controls.brake;
     let targetSpeed = 0;
+    const slipBonusKmh = this.isSlipstreaming ? 22 : 0;
 
     if (controls.nitro && this.nitroReserve > 0 && !controls.brake) {
       this.isNitroActive = true;
       this.nitroReserve = Math.max(0, this.nitroReserve - 22 * delta);
-      targetSpeed = this.nitroMaxSpeedKmh;
-      this.accelerationRate = 65; // aggressive rocket surge
+      targetSpeed = this.nitroMaxSpeedKmh + slipBonusKmh;
+      this.accelerationRate = 65 * this.accelMultiplier; // aggressive rocket surge
     } else {
       this.isNitroActive = false;
-      // Regenerate NOS slowly while cruising above 100 km/h
+      // Regenerate NOS while cruising above 100 km/h (accelerated by Slipstream & Upgrades)
       if (this.speedKmh > 100) {
-        this.nitroReserve = Math.min(100, this.nitroReserve + 4.5 * delta);
+        const regen = 4.5 + this.nitroRechargeBonus + (this.isSlipstreaming ? 12.0 : 0);
+        this.nitroReserve = Math.min(100, this.nitroReserve + regen * delta);
       }
 
-      if (controls.throttle) {
-        targetSpeed = this.maxSpeedKmh;
-        this.accelerationRate = 32;
+      if (effectiveThrottle) {
+        targetSpeed = this.maxSpeedKmh + slipBonusKmh;
+        this.accelerationRate = (32 + (this.isSlipstreaming ? 14 : 0)) * this.accelMultiplier;
       } else if (controls.brake) {
         targetSpeed = 0;
         this.accelerationRate = 95; // strong brake calipers
@@ -1064,7 +1176,7 @@ export class PlayerCar {
 
     // 2. Responsive Mobile Steering & Lane Swerve
     const speedFactor = Math.min(1, Math.max(0.2, this.speedKmh / 140));
-    const steerSensitivity = 14.5 * speedFactor;
+    const steerSensitivity = 14.5 * speedFactor * this.handlingMultiplier;
 
     let targetSteer = 0;
     if (controls.steerAxis !== undefined && Math.abs(controls.steerAxis) > 0.01) {
@@ -1186,13 +1298,49 @@ export class PlayerCar {
     this.updateBounds();
   }
 
-  public reset(startLaneIndex = 1): void {
+  public takeDamage(amount: number, forceFatal: boolean = false): { crashed: boolean; absorbedByShield: boolean } {
+    if (this.isCrashed) return { crashed: true, absorbedByShield: false };
+    if (this.shieldTimer > 0) {
+      this.shieldTimer = 0;
+      this.invulnerableTimer = 1.0;
+      return { crashed: false, absorbedByShield: true };
+    }
+    if (this.invulnerableTimer > 0 && !forceFatal) {
+      return { crashed: false, absorbedByShield: false };
+    }
+    if (forceFatal) {
+      this.currentHp = 0;
+      return { crashed: true, absorbedByShield: false };
+    }
+    this.currentHp = Math.max(0, this.currentHp - amount);
+    if (this.currentHp <= 0) {
+      return { crashed: true, absorbedByShield: false };
+    }
+    this.invulnerableTimer = 0.95;
+    return { crashed: false, absorbedByShield: false };
+  }
+
+  public heal(amount: number): void {
+    this.currentHp = Math.min(this.maxHp, this.currentHp + amount);
+  }
+
+  public activateShield(seconds: number): void {
+    this.shieldTimer = Math.max(this.shieldTimer, seconds);
+  }
+
+  public reset(startLaneIndex = 2): void {
     this.mesh.position.set(RoadManager.LANES[startLaneIndex], 0, 0);
     this.mesh.rotation.set(0, 0, 0);
+    this.mesh.visible = true;
     this.speedKmh = 0;
     this.steeringInertia = 0;
     this.lateralVelocity = 0;
     this.nitroReserve = 100;
+    this.currentHp = this.maxHp;
+    this.shieldTimer = 0;
+    this.invulnerableTimer = 0;
+    this.isSlipstreaming = false;
+    this.shieldAuraMesh.visible = false;
     this.isCrashed = false;
     this.isNitroActive = false;
     this.updateBounds();
@@ -1218,6 +1366,14 @@ export class PlayerCar {
         }
       });
     }
+    if (this.spoilerGroup) {
+      this.mesh.remove(this.spoilerGroup);
+      this.spoilerGroup.traverse((child) => {
+        if (child instanceof THREE.Mesh) child.geometry?.dispose();
+      });
+    }
+    this.shieldAuraMesh.geometry.dispose();
+    (this.shieldAuraMesh.material as THREE.Material).dispose();
     this.carPaintMaterial.dispose();
     this.carbonMat.dispose();
     this.glassMat.dispose();

@@ -101,16 +101,16 @@ jobs:
         continue-on-error: true
         if: startsWith(github.ref, 'refs/heads/main')
         with:
-          tag_name: v1.3.4
-          name: "VELOCITY X v1.3.4 — Koenigsegg Hypercar Fleet Update (Gemera, Regera & Agera RS)"
+          tag_name: v1.3.5
+          name: "VELOCITY X v1.3.5 — Real 3D Highway Fleet, Zero-Lag Quick Race & Tactical Police AI"
           body: |
-            ## 🏎️ VELOCITY X v1.3.4 — Koenigsegg Hypercar Fleet Update
+            ## 🏎️ VELOCITY X v1.3.5 — Major Realism & Gameplay Update
 
-            ### 🚀 What's New in v1.3.4:
-            - **Koenigsegg Gemera** (6,500 Coins) — 385 km/h Twin-Turbo Mega-GT with Cyan Neon Underglow.
-            - **Koenigsegg Regera** (8,000 Coins) — 410 km/h Direct-Drive Hybrid with Magenta Neon Underglow.
-            - **Koenigsegg Agera RS** (9,500 Coins) — 445 km/h World-Record Hypercar with Solar Amber Underglow.
-            - **Automatic OTA Hot-Sync**: Mobile devices with the game installed auto-update seamlessly in the background!
+            ### 🚀 What's New in v1.3.5:
+            - **Real 3D Highway Fleet (`.glb` Models)**: Replaced boxy traffic and police meshes with authentic real-world 3D `.glb` Sedans, SUVs, Pickups, Cargo/Panel Vans, Box Trucks, 18-Wheeler Semi Trucks, Police Sedans, and Police SUVs with draw-call batching.
+            - **Zero-Lag Quick Race Launch**: Background pre-warming of the 3D engine, active supercar `.glb`, core traffic assets, and WebGL shader compilation during countdown eliminates startup stutter.
+            - **Overhauled Police Chase AI**: Fixed center-line flank flipping, added cruiser-to-cruiser anti-merge avoidance & symmetric collision separation, respectful flanking ("side dena"), smooth staggered entry, and telegraphed PIT maneuvers.
+            - **Missions, Tuning & Highway Pickups**: Daily missions, car upgrades, EMP/Shield/Nitro/Magnet pickups, speed traps, and automatic OTA Hot-Sync updates!
 
             ### 📱 Download & Play on Every Device:
             - **Android (Phones & Tablets)**: Download `VELOCITY-X.apk` below and install directly!
@@ -171,7 +171,7 @@ jobs:
         continue-on-error: true
         if: startsWith(github.ref, 'refs/heads/main')
         with:
-          tag_name: v1.3.4
+          tag_name: v1.3.5
           files: |
             ./VELOCITY-X-Setup.exe
         env:

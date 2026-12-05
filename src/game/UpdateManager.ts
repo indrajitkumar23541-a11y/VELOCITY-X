@@ -112,7 +112,7 @@ class UpdateManager {
   }
 
   public getRemoteVersion(): string {
-    return this.latestCloudVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.3.4');
+    return this.latestCloudVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.3.5');
   }
 
   private latestCloudVersion: string = '';

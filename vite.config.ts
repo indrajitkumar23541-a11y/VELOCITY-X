@@ -5,7 +5,7 @@ import path from 'path';
 
 const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8'));
 const buildTimestamp = Date.now().toString();
-const appVersion = pkg.version || '1.3.4';
+const appVersion = pkg.version || '1.3.5';
 
 function swVersionPlugin(timestamp: string): Plugin {
   return {
